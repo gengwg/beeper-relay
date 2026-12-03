@@ -4,10 +4,12 @@ import threading
 import time
 import unittest
 import urllib.parse
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 
-from beeper_relay.api import BeeperClient
+from beeper_relay.api import APIError, BeeperClient
 from beeper_relay.relay import DuplicateOperation, Forwarder, RelayError
 from beeper_relay.watcher import Watcher
 
@@ -35,6 +37,16 @@ class FakeBeeperHandler(BaseHTTPRequestHandler):
         state = self.server.state
         if path == "/v1/chats/source-chat":
             self._json(state["source_chat"])
+        elif path == "/v1/chats/other-source":
+            self._json({**state["source_chat"], "id": "other-source"})
+        elif path == "/v1/chats/other-source/messages/message-1":
+            self._json(
+                {
+                    **state["source_message"],
+                    "chatID": "other-source",
+                    "text": "from another chat",
+                }
+            )
         elif path == "/v1/chats/destination-chat":
             self._json(state["destination_chat"])
         elif path == "/v1/chats/source-chat/messages":
@@ -158,6 +170,11 @@ class ForwarderTests(unittest.TestCase):
             "source-chat", "message-1", "destination-chat"
         )
 
+    def test_operation_id_does_not_concatenate_ambiguous_fields(self):
+        first = Forwarder._operation_id("source:a", "message", "destination")
+        second = Forwarder._operation_id("source", "a:message", "destination")
+        self.assertNotEqual(first, second)
+
     def test_prepare_is_read_only_and_neutralizes_mentions(self):
         forwarder = self.forwarder()
         plan = forwarder.prepare("source-chat", "message-1", "destination-chat")
@@ -185,6 +202,65 @@ class ForwarderTests(unittest.TestCase):
         forwarder.execute(plan)
         with self.assertRaises(DuplicateOperation):
             forwarder.execute(plan)
+        self.assertEqual(self.state["post_count"], 1)
+
+    def test_same_message_id_in_another_chat_is_not_duplicate(self):
+        first = self.forwarder().prepare("source-chat", "message-1", "destination-chat")
+        second = self.forwarder().prepare(
+            "other-source", "message-1", "destination-chat"
+        )
+        self.assertNotEqual(first["relay_id"], second["relay_id"])
+        self.forwarder().execute(first)
+        ledger = self.forwarder().execute(second)
+        self.assertEqual(ledger["status"], "sent")
+        self.assertEqual(self.state["post_count"], 2)
+
+    def test_legacy_ledger_still_prevents_duplicate(self):
+        forwarder = self.forwarder()
+        plan = self.prepare(forwarder)
+        legacy = forwarder._legacy_ledger_path(plan)
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text("{}\n")
+        with self.assertRaises(DuplicateOperation):
+            forwarder.execute(plan)
+        self.assertEqual(self.state["post_count"], 0)
+
+    def test_non_object_legacy_ledger_fails_closed_without_stranding_claim(self):
+        forwarder = self.forwarder()
+        plan = self.prepare(forwarder)
+        legacy = forwarder._legacy_ledger_path(plan)
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text("null\n")
+        with self.assertRaises(DuplicateOperation):
+            forwarder.execute(plan)
+        self.assertEqual(self.state["post_count"], 0)
+        self.assertEqual(list(legacy.parent.glob("*.claim")), [])
+
+    def test_legacy_ledger_for_another_source_is_not_duplicate(self):
+        forwarder = self.forwarder()
+        plan = forwarder.prepare("other-source", "message-1", "destination-chat")
+        legacy = forwarder._legacy_ledger_path(plan)
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text('{"source_chat_id":"source-chat"}\n')
+        ledger = forwarder.execute(plan)
+        self.assertEqual(ledger["status"], "sent")
+        self.assertEqual(self.state["post_count"], 1)
+
+    def test_concurrent_operation_claim_sends_once(self):
+        plan = self.prepare()
+        barrier = threading.Barrier(2)
+
+        def execute():
+            barrier.wait()
+            try:
+                return self.forwarder().execute(plan)["status"]
+            except DuplicateOperation:
+                return "duplicate"
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            statuses = list(pool.map(lambda _: execute(), range(2)))
+        self.assertEqual(statuses.count("sent"), 1)
+        self.assertEqual(statuses.count("duplicate"), 1)
         self.assertEqual(self.state["post_count"], 1)
 
     def test_non_self_message_is_rejected_before_send(self):
@@ -374,6 +450,18 @@ class ForwarderTests(unittest.TestCase):
         first.release_lock()
         second.acquire_lock()
         second.release_lock()
+
+    def test_watch_once_propagates_api_failure(self):
+        watcher = self.make_watcher()
+        with (
+            mock.patch.object(
+                watcher.client,
+                "list_messages",
+                side_effect=APIError("HTTP 401", status=401),
+            ),
+            self.assertRaises(APIError),
+        ):
+            watcher.run_forever(once=True)
 
 
 if __name__ == "__main__":

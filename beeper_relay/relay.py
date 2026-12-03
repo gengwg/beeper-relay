@@ -58,6 +58,14 @@ class Forwarder:
         self.data_dir = Path(data_dir)
         self.reconcile_seconds = reconcile_seconds
 
+    @staticmethod
+    def _operation_id(source_chat_id, message_id, destination_chat_id):
+        key = json.dumps(
+            ["beeper-relay", source_chat_id, message_id, destination_chat_id],
+            separators=(",", ":"),
+        )
+        return str(uuid.uuid5(uuid.NAMESPACE_URL, key))
+
     def prepare(
         self, source_chat_id, message_id, destination_chat_id, *, text_override=None
     ):
@@ -67,12 +75,7 @@ class Forwarder:
         self._validate_source(source, message)
         self._validate_destination(destination)
 
-        relay_id = str(
-            uuid.uuid5(
-                uuid.NAMESPACE_URL,
-                f"beeper-relay:{message['id']}:{destination['id']}",
-            )
-        )
+        relay_id = self._operation_id(source["id"], message["id"], destination["id"])
         original_text = message["text"] if text_override is None else text_override
         if not original_text.strip():
             raise RelayError("there is no message content to forward")
@@ -124,6 +127,57 @@ class Forwarder:
     def _ledger_path(self, relay_id):
         return self.data_dir / "ledger" / f"{relay_id}.json"
 
+    def _legacy_ledger_path(self, plan):
+        relay_id = str(
+            uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"beeper-relay:{plan['message']['id']}:{plan['destination']['id']}",
+            )
+        )
+        return self._ledger_path(relay_id)
+
+    def _legacy_duplicate(self, plan):
+        path = self._legacy_ledger_path(plan)
+        if not path.exists():
+            return False
+        try:
+            ledger = json.loads(path.read_text())
+        except (OSError, ValueError):
+            return True
+        if not isinstance(ledger, dict):
+            return True
+        # Old ledgers without a readable canonical source fail closed. An
+        # explicitly different source is a different operation, not a duplicate.
+        source = ledger.get("source_chat_id")
+        if not isinstance(source, str) or not source:
+            return True
+        return source == plan["source"]["id"]
+
+    def _claim(self, plan):
+        path = self._ledger_path(plan["relay_id"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        claim_path = path.with_suffix(".claim")
+        try:
+            descriptor = os.open(
+                claim_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
+            )
+        except FileExistsError:
+            raise DuplicateOperation(
+                "this source message was already forwarded to this destination; "
+                "inspect the ledger before trying again"
+            ) from None
+        os.close(descriptor)
+        if path.exists() or self._legacy_duplicate(plan):
+            claim_path.unlink()
+            raise DuplicateOperation(
+                "this source message was already forwarded to this destination; "
+                "inspect the ledger before trying again"
+            )
+        # If the initial save fails, the claim deliberately remains: the first
+        # operation may have started, so its outcome is unknown.
+        self._save(plan, "sending")
+        claim_path.unlink()
+
     def _save(self, plan, status, **values):
         path = self._ledger_path(plan["relay_id"])
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -152,13 +206,8 @@ class Forwarder:
         return ledger
 
     def execute(self, plan):
-        if self._ledger_path(plan["relay_id"]).exists():
-            raise DuplicateOperation(
-                "this source message was already forwarded to this destination; "
-                "inspect the ledger before trying again"
-            )
         self._ledger = None
-        self._save(plan, "sending")
+        self._claim(plan)
         try:
             response = self.client.send_message(
                 plan["destination"]["id"], plan["forwarded_text"]

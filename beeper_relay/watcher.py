@@ -149,6 +149,8 @@ class Watcher:
                             flush=True,
                         )
                 except APIError as error:
+                    if once:
+                        raise
                     print(
                         f"{self.route_name}: Beeper unavailable ({error}); retrying",
                         flush=True,
