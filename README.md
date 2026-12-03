@@ -130,7 +130,7 @@ The tests run a local fake Beeper HTTP API and cover success, self-message enfor
 
 ## Current limitations
 
-- No bidirectional relay or arbitrary route chains.
+- Bidirectional forwarding is limited to dedicated relay-chat pairs; arbitrary route chains are unsupported.
 - No group chats, attachments, reactions, edits, or deletion propagation.
 - No guarantee of remote delivery beyond the status exposed by Beeper.
 - No duplicate suppression across separate computers.
